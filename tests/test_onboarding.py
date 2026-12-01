@@ -271,6 +271,18 @@ def test_locate_and_install_macos_app_bundle_with_fallback_and_cli(tmp_path: Pat
     assert installed == fallback_dest
     assert (fallback_dest / "Contents" / "MacOS" / "Nollpost").is_file()
 
+    # Re-installing over an existing bundle must remove stale files (e.g. old dev Resources/bin/nollpost)
+    stale_wrapper = fallback_dest / "Contents" / "Resources" / "bin" / "nollpost"
+    stale_wrapper.parent.mkdir(parents=True, exist_ok=True)
+    stale_wrapper.write_text("#!/bin/sh\necho stale\n", encoding="utf-8")
+    reinstalled = install_macos_app_bundle(
+        source_bundle=src,
+        destinations=[fallback_dest],
+    )
+    assert reinstalled == fallback_dest
+    assert not stale_wrapper.exists()
+    assert (fallback_dest / "Contents" / "MacOS" / "Nollpost").is_file()
+
     opened: list[Path] = []
     out: list[str] = []
     rc = run_app_command(

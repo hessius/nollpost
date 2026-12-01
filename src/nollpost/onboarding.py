@@ -299,23 +299,55 @@ def install_macos_app_bundle(
                 return dest
         except OSError:
             pass
+
+        staging = dest.parent / f".{dest.name}.staging"
+        backup = dest.parent / f".{dest.name}.backup"
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(backup, ignore_errors=True)
+
+        copied = False
         if ditto_bin.is_file():
             proc = subprocess.run(
-                [str(ditto_bin), str(src), str(dest)],
+                [str(ditto_bin), str(src), str(staging)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if proc.returncode == 0 and _is_valid_app_bundle(dest):
-                return dest
-            if proc.stderr.strip():
+            if proc.returncode == 0:
+                copied = True
+            elif proc.stderr.strip():
                 output_fn(f"[warn] Could not copy to {dest}: {proc.stderr.strip()}")
         else:
+            try:
+                shutil.copytree(src, staging, symlinks=True)
+                copied = True
+            except OSError as exc:
+                output_fn(f"[warn] Could not copy to {dest}: {exc}")
+
+        if not copied or not _is_valid_app_bundle(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+            continue
+
+        try:
             if dest.exists():
-                shutil.rmtree(dest)
-            shutil.copytree(src, dest, symlinks=True)
-            if _is_valid_app_bundle(dest):
-                return dest
+                dest.rename(backup)
+            staging.rename(dest)
+        except OSError as exc:
+            output_fn(f"[warn] Could not replace {dest}: {exc}")
+            if dest.exists() and backup.exists():
+                shutil.rmtree(dest, ignore_errors=True)
+            if backup.exists() and not dest.exists():
+                try:
+                    backup.rename(dest)
+                except OSError:
+                    pass
+            shutil.rmtree(staging, ignore_errors=True)
+            continue
+
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        if _is_valid_app_bundle(dest):
+            return dest
     return None
 
 

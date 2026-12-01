@@ -19,6 +19,7 @@ from nollpost.updates import (
     UPGRADE_COMMAND,
     async_check_for_update,
     extract_version_from_formula,
+    get_current_version,
     is_newer_version,
     parse_version_tuple,
 )
@@ -135,6 +136,27 @@ async def test_async_check_for_update_cache_errors_and_opt_out(tmp_path: Path, m
     )
     assert err_res["update_available"] is False
     assert "offline" in err_res["error"]
+
+    # Stale cached latest_version older than current_version invalidates the cache immediately
+    stale_cache_dir = tmp_path / "stale_cache"
+    stale_cache_dir.mkdir(parents=True)
+    (stale_cache_dir / "update_check.json").write_text(
+        '{"latest_version": "0.2.0", "checked_at": "2026-12-01T00:00:00+00:00", "checked_epoch": 9999999999}',
+        encoding="utf-8",
+    )
+    refreshed = await async_check_for_update(
+        stale_cache_dir,
+        current_version="0.5.1",
+        fetcher=fake_fetch,
+    )
+    assert calls == 3
+    assert refreshed["latest_version"] == "0.5.0"
+    assert refreshed["update_available"] is False
+
+    # Stale editable dist-info metadata ("0.1.0") must not override newer module __version__
+    monkeypatch.setattr("nollpost.updates.pkg_version", lambda _name: "0.1.0")
+    monkeypatch.setattr("nollpost.updates._FALLBACK_VERSION", "0.5.1")
+    assert get_current_version() == "0.5.1"
 
 
 @pytest.mark.asyncio

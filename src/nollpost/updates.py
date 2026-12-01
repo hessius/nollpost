@@ -27,10 +27,14 @@ _FORMULA_VERSION_RE = re.compile(r'^\s*version\s+"v?([0-9]+(?:\.[0-9]+)*)"', re.
 
 def get_current_version() -> str:
     """Return the installed nollpost package version string."""
+    mod_ver = str(_FALLBACK_VERSION or "").strip()
     try:
-        return pkg_version("nollpost")
+        meta_ver = pkg_version("nollpost")
     except PackageNotFoundError:
-        return _FALLBACK_VERSION
+        return mod_ver
+    if mod_ver and is_newer_version(mod_ver, meta_ver):
+        return mod_ver
+    return meta_ver or mod_ver
 
 
 def parse_version_tuple(raw: str) -> tuple[int, ...]:
@@ -103,7 +107,7 @@ def _read_fresh_cache(cache_file: Path, current: str) -> Optional[dict[str, Any]
         if time.time() - checked_epoch > CACHE_TTL_SECONDS:
             return None
         latest = str(cached.get("latest_version") or "")
-        if not latest:
+        if not latest or is_newer_version(current, latest):
             return None
         return _build_payload(
             current=current,
