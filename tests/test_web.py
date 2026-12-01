@@ -1342,6 +1342,7 @@ def test_auto_digest_unsubscribe_button_in_chromium(tmp_path: Path, monkeypatch)
             return
 
         def do_GET(self):
+            time.sleep(0.25)
             body = b"<html><body><h1>You have been unsubscribed</h1></body></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -1352,9 +1353,17 @@ def test_auto_digest_unsubscribe_button_in_chromium(tmp_path: Path, monkeypatch)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
     srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
     srv_thread.start()
-    unsub_url = f"http://127.0.0.1:{srv.server_address[1]}/unsub"
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
 
     class _UiDigestBridge(FakeBridge):
+        def __init__(self):
+            super().__init__()
+            self.list_accounts_calls = 0
+
+        def list_accounts(self) -> list[AccountInfo]:
+            self.list_accounts_calls += 1
+            return super().list_accounts()
+
         def check_for_new_mail(self) -> bool:
             return False
 
@@ -1363,32 +1372,39 @@ def test_auto_digest_unsubscribe_button_in_chromium(tmp_path: Path, monkeypatch)
 
     cfg = load_config()
     store = TriageStore(cfg.db_path)
-    store.set_cached_extraction(
-        "v5:c=0:p=:w=:pat=builtin:iCloud:55:m55",
-        {
-            "unsub_target": {
-                "kind": "https_link",
-                "url": unsub_url,
-                "source": "body",
-                "matched_label": "Unsubscribe",
-                "confidence": 0.9,
-            }
-        },
-    )
-    entry_id = store.log_action(
-        run_id="auto-20261201",
-        account="iCloud",
-        internal_id="55",
-        sender="Deals <deals@shop.example>",
-        subject="Auto-archived newsletter",
-        action="archive",
-        status="ok",
-        detail="Auto-Archive",
-        archive_mailbox="Archive",
-        rfc_message_id="m55",
-        source="auto",
-    )
-    app, token = create_app(cfg, store, _UiDigestBridge(), token="ui-digest-unsub", allow_private_urls=True)
+    entry_ids: list[int] = []
+    for idx in range(1, 9):
+        store.set_cached_extraction(
+            f"v5:c=0:p=:w=:pat=builtin:iCloud:{50 + idx}:m{50 + idx}",
+            {
+                "unsub_target": {
+                    "kind": "https_link",
+                    "url": f"{base_url}/unsub-{idx}",
+                    "source": "body",
+                    "matched_label": "Unsubscribe",
+                    "confidence": 0.9,
+                }
+            },
+        )
+        eid = store.log_action(
+            run_id="auto-20261201",
+            account="iCloud",
+            internal_id=str(50 + idx),
+            sender=f"Deals{idx} <deals{idx}@shop{idx}.example>",
+            subject=f"Auto-archived newsletter {idx}",
+            action="archive",
+            status="ok",
+            detail="Auto-Archive",
+            archive_mailbox="Archive",
+            rfc_message_id=f"m{50 + idx}",
+            source="auto",
+        )
+        entry_ids.append(eid)
+
+    # Newest entries are rendered at top; middle entries sit around scrollTop=120
+    id_a, id_b = entry_ids[3], entry_ids[2]
+    bridge = _UiDigestBridge()
+    app, token = create_app(cfg, store, bridge, token="ui-digest-unsub", allow_private_urls=True)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
@@ -1414,21 +1430,56 @@ def test_auto_digest_unsubscribe_button_in_chromium(tmp_path: Path, monkeypatch)
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
 
                 await page.goto(f"http://127.0.0.1:{port}/?key={token}", wait_until="domcontentloaded")
-                unsub_btn = page.locator(f'button[data-digest-unsub="{entry_id}"]')
-                undo_btn = page.locator(f'button[data-digest-undo="{entry_id}"]')
-                await unsub_btn.wait_for(timeout=8000)
-                await undo_btn.wait_for(timeout=5000)
+                list_loc = page.locator("#auto-digest-banner .auto-digest-list")
+                await list_loc.wait_for(timeout=8000)
+                await page.locator(f'button[data-digest-undo="{id_a}"]').wait_for(timeout=5000)
 
-                await unsub_btn.click()
-                await page.locator("#confirm-modal:not(.hidden)").wait_for(timeout=5000)
-                modal_text = await page.locator("#confirm-modal").inner_text()
-                assert "Auto-archived newsletter" in modal_text
-                assert unsub_url in modal_text
+                # Scroll down inside the auto-digest list so overflow scrollTop is active
+                scrolled_top = await page.evaluate(
+                    """() => {
+                        const el = document.querySelector('#auto-digest-banner .auto-digest-list');
+                        el.scrollTop = 120;
+                        return el.scrollTop;
+                    }"""
+                )
+                assert scrolled_top >= 100
 
-                await page.locator("#modal-confirm").click()
-                await page.locator("#results-banner:not(.hidden)").wait_for(timeout=10000)
-                assert await unsub_btn.count() == 0
-                assert "Unsubscribed" in (await page.locator("#auto-digest-banner").inner_text())
+                btn_a = page.locator(f'button[data-digest-unsub="{id_a}"]')
+                btn_b = page.locator(f'button[data-digest-unsub="{id_b}"]')
+                await btn_a.click()
+                # Direct queue: no blocking confirmation modal opens
+                assert await page.locator("#confirm-modal.hidden").count() == 1
+                # Immediately click second item while first is still running
+                await btn_b.click()
+
+                # Wait until both results accumulate in #results-banner
+                await page.wait_for_function(
+                    "() => document.querySelectorAll('#results-banner .result-row').length === 2",
+                    timeout=15000,
+                )
+                results_text = await page.locator("#results-banner").inner_text()
+                assert "Deals4" in results_text
+                assert "Deals3" in results_text
+
+                # Scroll position in .auto-digest-list remained preserved (never reset to 0)
+                final_scroll_top = await page.evaluate(
+                    "() => document.querySelector('#auto-digest-banner .auto-digest-list')?.scrollTop ?? -1"
+                )
+                assert final_scroll_top >= 100
+
+                assert await btn_a.count() == 0
+                assert await btn_b.count() == 0
+                row_a_text = await page.locator(f'[data-digest-row-id="{id_a}"]').inner_text()
+                row_b_text = await page.locator(f'[data-digest-row-id="{id_b}"]').inner_text()
+                assert "Unsubscribed" in row_a_text
+                assert "Unsubscribed" in row_b_text
+
+                # Cached known_accounts avoids redundant bridge.list_accounts() across queued items
+                assert bridge.list_accounts_calls <= 1
+
+                # Clear button dismisses the accumulated results banner
+                await page.locator("#btn-clear-results").click()
+                await page.locator("#results-banner.hidden").wait_for(state="attached", timeout=5000)
                 assert page_errors == []
                 await browser.close()
         finally:

@@ -53,6 +53,10 @@
     auditSeq: 0,
     autoDigest: null,
     autoDigestExpanded: true,
+    autoDigestScrollTop: 0,
+    digestUnsubQueue: [],
+    digestUnsubActiveId: null,
+    digestUnsubRunning: false,
     updateInfo: null,
   };
 
@@ -791,18 +795,58 @@
       </table>`;
   }
 
+  function renderAutoDigestRowActionsHtml(row) {
+    let unsubHtml = "";
+    if (row.unsubscribed) {
+      unsubHtml = `<span class="pill green">${escapeHtml(t("digest.unsubbed_badge"))}</span>`;
+    } else if (state.digestUnsubActiveId === row.id) {
+      unsubHtml = `<span class="pill accent digest-working-pill">${snabelLoaderSvg(12, "snabel-loader-tiny")} ${escapeHtml(t("digest.unsub_working"))}</span>`;
+    } else if (state.digestUnsubQueue.includes(row.id)) {
+      unsubHtml = `<span class="pill muted">${escapeHtml(t("digest.unsub_queued"))}</span>`;
+    } else if (row.can_unsubscribe) {
+      unsubHtml = `<button class="btn tiny secondary" data-digest-unsub="${row.id}" title="${escapeHtml(t("digest.unsub_btn_title", { method: row.unsub_method || "https_link" }))}">${escapeHtml(t("digest.unsub_btn"))}</button>`;
+    }
+    const undoBtn = row.can_undo_archive
+      ? `<button class="btn tiny secondary" data-digest-undo="${row.id}">${escapeHtml(t("digest.undo_btn"))}</button>`
+      : "";
+    return `${unsubHtml}${undoBtn}`;
+  }
+
   function renderAutoDigest() {
     const el = qs("auto-digest-banner");
     if (!el) return;
+    const prevList = el.querySelector(".auto-digest-list");
+    const prevScrollTop = prevList ? prevList.scrollTop : state.autoDigestScrollTop;
+    state.autoDigestScrollTop = prevScrollTop;
+
     const digest = state.autoDigest;
     const items = digest?.items || [];
     const warnings = digest?.last_warnings || [];
     if (!items.length && !warnings.length) {
       el.classList.add("hidden");
       el.innerHTML = "";
+      el.dataset.digestSig = "";
+      state.autoDigestScrollTop = 0;
       return;
     }
     const summ = digest.summary || { archived: 0, declined: 0, failed: 0 };
+    const currentSig = `${state.locale}|${JSON.stringify(summ)}|${warnings.join("\n")}|${items
+      .map((r) => `${r.id}:${r.status}:${r.action}:${r.undone_at || ""}:${r.detail || ""}`)
+      .join(",")}`;
+
+    if (state.autoDigestExpanded && prevList && el.dataset.digestSig === currentSig) {
+      for (const row of items) {
+        const actionsEl = prevList.querySelector(`[data-digest-row-id="${row.id}"] .auto-digest-row-actions`);
+        if (actionsEl) {
+          const nextHtml = renderAutoDigestRowActionsHtml(row);
+          if (actionsEl.innerHTML !== nextHtml) {
+            actionsEl.innerHTML = nextHtml;
+          }
+        }
+      }
+      return;
+    }
+
     const pills = [];
     if (summ.archived > 0) pills.push(`<span class="pill green">${escapeHtml(t("digest.archived_pill", { count: summ.archived }))}</span>`);
     if (summ.declined > 0) pills.push(`<span class="pill accent">${escapeHtml(t("digest.declined_pill", { count: summ.declined }))}</span>`);
@@ -815,15 +859,7 @@
           .map((row) => {
             const st = String(row.status || "");
             const stCls = st === "ok" ? "green" : st === "failed" ? "danger" : "warn";
-            const unsubHtml = row.unsubscribed
-              ? `<span class="pill green">${escapeHtml(t("digest.unsubbed_badge"))}</span>`
-              : row.can_unsubscribe
-              ? `<button class="btn tiny secondary" data-digest-unsub="${row.id}" title="${escapeHtml(t("digest.unsub_btn_title", { method: row.unsub_method || "https_link" }))}">${escapeHtml(t("digest.unsub_btn"))}</button>`
-              : "";
-            const undoBtn = row.can_undo_archive
-              ? `<button class="btn tiny secondary" data-digest-undo="${row.id}">${escapeHtml(t("digest.undo_btn"))}</button>`
-              : "";
-            return `<div class="auto-digest-row">
+            return `<div class="auto-digest-row" data-digest-row-id="${row.id}">
               <div class="auto-digest-row-main">
                 <div><strong>${escapeHtml(row.subject || t("row.no_subject"))}</strong> <span class="pill ${stCls}">${escapeHtml(actionLabel(row.action))}</span></div>
                 <div class="sub-meta">
@@ -832,7 +868,7 @@
                   ${row.detail ? `<span>· ${escapeHtml(row.detail)}</span>` : ""}
                 </div>
               </div>
-              <div class="auto-digest-row-actions">${unsubHtml}${undoBtn}</div>
+              <div class="auto-digest-row-actions">${renderAutoDigestRowActionsHtml(row)}</div>
             </div>`;
           })
           .join("")}</div>`
@@ -852,7 +888,12 @@
       ${warnHtml}
       ${rowsHtml}
     `;
+    el.dataset.digestSig = state.autoDigestExpanded ? currentSig : "";
     el.classList.remove("hidden");
+    if (state.autoDigestExpanded && prevScrollTop > 0) {
+      const nextList = el.querySelector(".auto-digest-list");
+      if (nextList) nextList.scrollTop = prevScrollTop;
+    }
   }
 
   async function loadAutoDigest() {
@@ -1037,13 +1078,18 @@
   function renderJobResults(results, scanWarning = "") {
     const resEl = qs("results-banner");
     state.lastJobResults = results || [];
-    if (!results.length && !scanWarning) return;
+    if (!state.lastJobResults.length && !scanWarning) {
+      resEl.classList.add("hidden");
+      resEl.innerHTML = "";
+      delete resEl.dataset.kind;
+      return;
+    }
     resEl.dataset.kind = "results";
     resEl.classList.remove("hidden");
     const warnRow = scanWarning
       ? `<div class="result-row"><div><span class="pill warn">${escapeHtml(t("results.warning"))}</span> ${escapeHtml(scanWarning)}</div></div>`
       : "";
-    const rows = results
+    const rows = state.lastJobResults
       .map((r, idx) => {
         const cls = r.status === "ok" || r.status === "drafted" ? "green" : r.status === "blocked_captcha" ? "warn" : "danger";
         const btns = [];
@@ -1065,7 +1111,91 @@
         </div>`;
       })
       .join("");
-    resEl.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px;margin-bottom:6px;"><strong>${escapeHtml(t("results.header", { count: results.length }))}</strong><span style="font-size:11px;color:var(--text-secondary);">${escapeHtml(t("results.reset_note"))}</span></div>${warnRow}${rows}`;
+    resEl.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px;margin-bottom:6px;"><strong>${escapeHtml(t("results.header", { count: state.lastJobResults.length }))}</strong><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span style="font-size:11px;color:var(--text-secondary);">${escapeHtml(t("results.reset_note"))}</span><button type="button" class="btn tiny secondary" id="btn-clear-results">${escapeHtml(t("results.clear"))}</button></div></div><div class="results-list">${warnRow}${rows}</div>`;
+  }
+
+  function appendJobResult(result) {
+    if (!result) return;
+    const resEl = qs("results-banner");
+    const existing = resEl && resEl.dataset.kind === "results" && Array.isArray(state.lastJobResults)
+      ? state.lastJobResults
+      : [];
+    renderJobResults([...existing, result]);
+    const listEl = resEl ? resEl.querySelector(".results-list") : null;
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  function enqueueDigestUnsub(entryId) {
+    if (!entryId || state.digestUnsubActiveId === entryId || state.digestUnsubQueue.includes(entryId)) {
+      return;
+    }
+    state.digestUnsubQueue.push(entryId);
+    renderAutoDigest();
+    drainDigestUnsubQueue();
+  }
+
+  async function drainDigestUnsubQueue() {
+    if (state.digestUnsubRunning) return;
+    state.digestUnsubRunning = true;
+    const progEl = qs("progress-banner");
+    try {
+      while (state.digestUnsubQueue.length > 0) {
+        const entryId = state.digestUnsubQueue.shift();
+        const row = (state.autoDigest?.items || []).find((r) => r.id === entryId);
+        if (!row || row.unsubscribed) {
+          continue;
+        }
+        state.digestUnsubActiveId = entryId;
+        renderAutoDigest();
+        if (progEl) {
+          const progMsg = state.digestUnsubQueue.length > 0
+            ? t("digest.unsub_running_more", { sender: row.sender, queued: state.digestUnsubQueue.length })
+            : t("digest.unsub_running", { sender: row.sender });
+          progEl.classList.remove("hidden");
+          progEl.innerHTML = `<span class="snabel-loader-inline-wrap">${snabelLoaderSvg(18, "snabel-loader-inline")}<span>${escapeHtml(progMsg)}</span></span>`;
+        }
+        try {
+          const resp = await api(`/api/audit-log/${entryId}/unsubscribe`, {
+            method: "POST",
+            body: JSON.stringify({ headless: !qs("show-browser-toggle").checked }),
+          });
+          if (resp.result) {
+            appendJobResult(resp.result);
+          }
+          if (resp.digest) {
+            state.autoDigest = resp.digest;
+          }
+          if (state.data) {
+            if (resp.stats) state.data.stats = resp.stats;
+            if (resp.missed) state.data.missed = resp.missed;
+            renderTabs();
+            renderHeader();
+            if (state.category === "missed") {
+              renderMissedQueue();
+            }
+          }
+        } catch (err) {
+          appendJobResult({
+            uid: "",
+            account: row.account || "",
+            internal_id: row.internal_id || "",
+            sender: row.sender || "",
+            subject: row.subject || "",
+            action: "unsub_only",
+            status: "failed",
+            detail: err.message,
+          });
+        } finally {
+          state.digestUnsubActiveId = null;
+          renderAutoDigest();
+        }
+      }
+    } finally {
+      state.digestUnsubRunning = false;
+      state.digestUnsubActiveId = null;
+      if (progEl) progEl.classList.add("hidden");
+      renderAutoDigest();
+    }
   }
 
   function showProofModal(idx) {
@@ -1789,6 +1919,10 @@
         await refreshSenderRulesData();
         return;
       }
+      if (target.id === "btn-clear-results") {
+        renderJobResults([]);
+        return;
+      }
       if (target.id === "btn-auto-digest-toggle") {
         state.autoDigestExpanded = !state.autoDigestExpanded;
         renderAutoDigest();
@@ -1804,6 +1938,7 @@
       if (target.dataset.digestUndo) {
         const entryId = Number(target.dataset.digestUndo);
         const undoBtn = target instanceof HTMLButtonElement ? target : null;
+        const row = (state.autoDigest?.items || []).find((r) => r.id === entryId);
         const progEl = qs("progress-banner");
         if (undoBtn) undoBtn.disabled = true;
         if (progEl) {
@@ -1814,64 +1949,25 @@
         try {
           resp = await api(`/api/audit-log/${entryId}/undo`, { method: "POST" });
         } finally {
-          if (progEl) progEl.classList.add("hidden");
+          if (progEl && !state.digestUnsubRunning) progEl.classList.add("hidden");
           if (undoBtn) undoBtn.disabled = false;
         }
-        const resEl = qs("results-banner");
-        if (resEl) {
-          resEl.className = "results-banner";
-          resEl.dataset.kind = "results";
-          resEl.textContent = t("digest.restored_ok", { dest: resp.restored_to || "INBOX" });
-          resEl.classList.remove("hidden");
-        }
+        appendJobResult({
+          uid: "",
+          account: row?.account || "",
+          internal_id: row?.internal_id || "",
+          sender: row?.sender || "",
+          subject: row?.subject || "",
+          action: "undo_archive",
+          status: "ok",
+          detail: t("digest.restored_ok", { dest: resp.restored_to || "INBOX" }),
+        });
         await loadAutoDigest();
         await loadState(false);
         return;
       }
       if (target.dataset.digestUnsub) {
-        const entryId = Number(target.dataset.digestUnsub);
-        const triggerBtn = target instanceof HTMLButtonElement ? target : null;
-        const row = (state.autoDigest?.items || []).find((r) => r.id === entryId);
-        if (!row) return;
-        const urlBox = isSafeHttpUrl(row.unsub_url)
-          ? `<div class="preview-box"><strong>${escapeHtml(t("proof.endpoint"))}</strong> [${escapeHtml(row.unsub_method || "https_link")}]<br/><code>${escapeHtml(row.unsub_url)}</code></div>`
-          : "";
-        qs("modal-title").textContent = t("digest.unsub_confirm_title");
-        qs("modal-body").innerHTML = `<div class="confirm-warning warn">${tHtml("digest.unsub_confirm_body", {
-          sender: row.sender,
-          subject: row.subject || t("row.no_subject"),
-        })}</div>${urlBox}`;
-        qs("modal-confirm").disabled = false;
-        qs("confirm-modal").classList.remove("hidden");
-        state.confirmCallback = async () => {
-          qs("confirm-modal").classList.add("hidden");
-          const progEl = qs("progress-banner");
-          if (triggerBtn) triggerBtn.disabled = true;
-          if (progEl) {
-            progEl.classList.remove("hidden");
-            progEl.innerHTML = `<span class="snabel-loader-inline-wrap">${snabelLoaderSvg(18, "snabel-loader-inline")}<span>${escapeHtml(t("digest.unsub_running", { sender: row.sender }))}</span></span>`;
-          }
-          let resp;
-          try {
-            resp = await api(`/api/audit-log/${entryId}/unsubscribe`, {
-              method: "POST",
-              body: JSON.stringify({ headless: !qs("show-browser-toggle").checked }),
-            });
-          } finally {
-            if (progEl) progEl.classList.add("hidden");
-            if (triggerBtn) triggerBtn.disabled = false;
-          }
-          if (resp.result) {
-            renderJobResults([resp.result]);
-          }
-          if (resp.digest) {
-            state.autoDigest = resp.digest;
-            renderAutoDigest();
-          } else {
-            await loadAutoDigest();
-          }
-          await loadState(false);
-        };
+        enqueueDigestUnsub(Number(target.dataset.digestUnsub));
         return;
       }
       if (target.dataset.auditSource) {
@@ -2171,8 +2267,17 @@
           : t("results.marked_unsub");
         qs("snapshot-modal").classList.add("hidden");
         renderJobResults(state.lastJobResults);
+        if (state.data) {
+          if (resp.stats) state.data.stats = resp.stats;
+          if (resp.missed) state.data.missed = resp.missed;
+          renderTabs();
+          renderHeader();
+          if (state.category === "missed") renderMissedQueue();
+        }
         await loadAutoDigest();
-        await loadState(false);
+        if (resp.archived) {
+          await loadState(false);
+        }
         return;
       }
       if (target.dataset.missedMarkUnsub) {

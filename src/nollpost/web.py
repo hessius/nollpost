@@ -30,7 +30,7 @@ from nollpost.executor import BatchExecutor
 from nollpost.extractor import extract_email_info
 from nollpost.mail_bridge import AppleMailBridge, parse_sender_parts, validate_archive_destination
 from nollpost.missed_export import format_missed_bug_report, redact_missed_entry
-from nollpost.models import ClassifiedItem, ExecutionItemResult
+from nollpost.models import AccountInfo, ClassifiedItem, ExecutionItemResult
 from nollpost.packs import BUILTIN_PACKS
 from nollpost.patterns_loader import load_unsub_patterns
 from nollpost.playwright_runner import is_public_http_url, run_playwright_action
@@ -212,6 +212,7 @@ class AppRuntime:
     executor: BatchExecutor
     token: str
     snapshots: dict[str, ScanSnapshot] = field(default_factory=dict)
+    known_accounts: list[AccountInfo] = field(default_factory=list)
     jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     scan_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     background_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
@@ -297,7 +298,25 @@ class AppRuntime:
             }
             self.touch_activity()
         self.snapshots[mode] = snap
+        if snap.accounts:
+            self.known_accounts = list(snap.accounts)
         return snap
+
+    async def resolve_accounts(self) -> list[AccountInfo]:
+        """Return accounts from active snapshot, cached known_accounts, or Mail.app bridge."""
+        snap = self.snapshots.get("inbox") or self.snapshots.get("catchup")
+        if snap and snap.accounts:
+            self.known_accounts = list(snap.accounts)
+            return list(snap.accounts)
+        if self.known_accounts:
+            return list(self.known_accounts)
+        try:
+            accounts_list = await asyncio.to_thread(self.bridge.list_accounts)
+        except Exception:
+            accounts_list = []
+        if accounts_list:
+            self.known_accounts = list(accounts_list)
+        return accounts_list
 
     async def get_snapshot(
         self,
@@ -1051,13 +1070,7 @@ def create_app(
                 if not account:
                     raise HTTPException(status_code=400, detail="Missing account for audit entry")
 
-                snap = runtime.snapshots.get("inbox") or runtime.snapshots.get("catchup")
-                accounts_list = snap.accounts if snap else []
-                if not accounts_list:
-                    try:
-                        accounts_list = await asyncio.to_thread(runtime.bridge.list_accounts)
-                    except Exception:
-                        accounts_list = []
+                accounts_list = await runtime.resolve_accounts()
                 acct_archive_map = {a.name: a.archive_mailbox for a in accounts_list}
                 acct_inbox_map = {a.name: a.inbox_mailbox for a in accounts_list}
 
@@ -1122,13 +1135,7 @@ def create_app(
                 subject = str(entry.get("subject") or "").strip()
                 archive_mailbox = str(entry.get("archive_mailbox") or "").strip()
 
-                snap = runtime.snapshots.get("inbox") or runtime.snapshots.get("catchup")
-                accounts_list = snap.accounts if snap else []
-                if not accounts_list:
-                    try:
-                        accounts_list = await asyncio.to_thread(runtime.bridge.list_accounts)
-                    except Exception:
-                        accounts_list = []
+                accounts_list = await runtime.resolve_accounts()
                 acct_archive_map = {a.name: a.archive_mailbox for a in accounts_list}
                 from_mailbox = (
                     archive_mailbox
