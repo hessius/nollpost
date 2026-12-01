@@ -12,8 +12,8 @@ from urllib.parse import urlparse
 from nollpost.config import TriageConfig
 from nollpost.extractor import extract_pdf_attachment
 from nollpost.mail_bridge import AppleMailBridge, is_gmail_all_mail_destination
-from nollpost.models import ClassifiedItem, ExecutionItemResult, PlaywrightOutcome
-from nollpost.patterns_loader import load_unsub_patterns
+from nollpost.models import ClassifiedItem, ExecutionItemResult, PlaywrightOutcome, UnsubTarget
+from nollpost.patterns_loader import UnsubPatterns, load_unsub_patterns
 from nollpost.playwright_runner import is_public_http_url, run_playwright_action, try_rfc8058_one_click
 from nollpost.store import TriageStore
 
@@ -111,6 +111,68 @@ class BatchExecutor:
                 preferred_action=chosen_action,
                 keep_subscribed=True,
             )
+
+    async def execute_unsubscribe_target(
+        self,
+        unsub_target: UnsubTarget,
+        *,
+        fallback_unsub_url: Optional[str] = None,
+        user_email: str = "",
+        headless: bool = True,
+        force_playwright: bool = False,
+        patterns: Optional[UnsubPatterns] = None,
+    ) -> PlaywrightOutcome:
+        """Execute Tier 1 RFC 8058 POST (when eligible) and Tier 2 Playwright unsubscribe."""
+        unsub_patterns = patterns or load_unsub_patterns(self.config.patterns_path)
+        low_unsub_url = unsub_target.url.lower()
+        try_post_first = (
+            unsub_target.kind == "rfc8058_one_click"
+            or "one-click" in low_unsub_url
+            or "oneclick" in low_unsub_url
+        ) and not force_playwright
+        if try_post_first:
+            outcome = await try_rfc8058_one_click(
+                unsub_target.url,
+                allow_private=self.allow_private_urls,
+                patterns=unsub_patterns,
+            )
+            if outcome.status == "failed":
+                outcome = await run_playwright_action(
+                    unsub_target.url,
+                    mode="unsubscribe",
+                    user_email=user_email,
+                    screenshots_dir=self.config.screenshots_dir,
+                    headless=headless,
+                    allow_private=self.allow_private_urls,
+                    browser_locale=self.config.browser_locale,
+                    accept_language=self.config.accept_language,
+                    patterns=unsub_patterns,
+                )
+        else:
+            outcome = await run_playwright_action(
+                unsub_target.url,
+                mode="unsubscribe",
+                user_email=user_email,
+                screenshots_dir=self.config.screenshots_dir,
+                headless=headless,
+                allow_private=self.allow_private_urls,
+                browser_locale=self.config.browser_locale,
+                accept_language=self.config.accept_language,
+                patterns=unsub_patterns,
+            )
+        if outcome.status == "failed" and fallback_unsub_url and fallback_unsub_url != unsub_target.url:
+            outcome = await run_playwright_action(
+                fallback_unsub_url,
+                mode="unsubscribe",
+                user_email=user_email,
+                screenshots_dir=self.config.screenshots_dir,
+                headless=headless,
+                allow_private=self.allow_private_urls,
+                browser_locale=self.config.browser_locale,
+                accept_language=self.config.accept_language,
+                patterns=unsub_patterns,
+            )
+        return outcome
 
     async def execute_batch(
         self,
@@ -323,56 +385,14 @@ class BatchExecutor:
                     if sender_key in unsub_cache:
                         outcome = unsub_cache[sender_key]
                     else:
-                        force_pw = item.repeat_offender_days is not None
-                        low_unsub_url = unsub_t.url.lower()
-                        try_post_first = (
-                            unsub_t.kind == "rfc8058_one_click"
-                            or "one-click" in low_unsub_url
-                            or "oneclick" in low_unsub_url
-                        ) and not force_pw
-                        if try_post_first:
-                            outcome = await try_rfc8058_one_click(
-                                unsub_t.url,
-                                allow_private=self.allow_private_urls,
-                                patterns=unsub_patterns,
-                            )
-                            if outcome.status == "failed":
-                                outcome = await run_playwright_action(
-                                    unsub_t.url,
-                                    mode="unsubscribe",
-                                    user_email=user_email,
-                                    screenshots_dir=self.config.screenshots_dir,
-                                    headless=headless,
-                                    allow_private=self.allow_private_urls,
-                                    browser_locale=self.config.browser_locale,
-                                    accept_language=self.config.accept_language,
-                                    patterns=unsub_patterns,
-                                )
-                        else:
-                            outcome = await run_playwright_action(
-                                unsub_t.url,
-                                mode="unsubscribe",
-                                user_email=user_email,
-                                screenshots_dir=self.config.screenshots_dir,
-                                headless=headless,
-                                allow_private=self.allow_private_urls,
-                                browser_locale=self.config.browser_locale,
-                                accept_language=self.config.accept_language,
-                                patterns=unsub_patterns,
-                            )
-                        fb_url = item.extracted.fallback_unsub_url
-                        if outcome.status == "failed" and fb_url and fb_url != unsub_t.url:
-                            outcome = await run_playwright_action(
-                                fb_url,
-                                mode="unsubscribe",
-                                user_email=user_email,
-                                screenshots_dir=self.config.screenshots_dir,
-                                headless=headless,
-                                allow_private=self.allow_private_urls,
-                                browser_locale=self.config.browser_locale,
-                                accept_language=self.config.accept_language,
-                                patterns=unsub_patterns,
-                            )
+                        outcome = await self.execute_unsubscribe_target(
+                            unsub_t,
+                            fallback_unsub_url=item.extracted.fallback_unsub_url,
+                            user_email=user_email,
+                            headless=headless,
+                            force_playwright=(item.repeat_offender_days is not None),
+                            patterns=unsub_patterns,
+                        )
                         unsub_cache[sender_key] = outcome
                         if outcome.status == "success":
                             self.store.record_unsubscribed(

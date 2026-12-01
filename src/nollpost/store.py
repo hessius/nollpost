@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from nollpost.mail_bridge import parse_sender_parts
+
 STAT_KEYS = (
     "total_unsubscribed",
     "total_archived",
@@ -49,30 +51,37 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def days_since_iso(iso_ts: Optional[str]) -> Optional[int]:
+def _parse_iso_utc(iso_ts: Optional[str]) -> Optional[datetime]:
     if not iso_ts:
         return None
+    raw = str(iso_ts).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(iso_ts)
+        dt = datetime.fromisoformat(raw)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        delta = datetime.now(timezone.utc) - dt
-        return max(0, int(delta.total_seconds() // 86400))
+        return dt
     except ValueError:
         return None
+
+
+def days_since_iso(iso_ts: Optional[str]) -> Optional[int]:
+    dt = _parse_iso_utc(iso_ts)
+    if dt is None:
+        return None
+    delta = datetime.now(timezone.utc) - dt
+    return max(0, int(delta.total_seconds() // 86400))
 
 
 def hours_since_iso(iso_ts: Optional[str]) -> Optional[float]:
-    if not iso_ts:
+    dt = _parse_iso_utc(iso_ts)
+    if dt is None:
         return None
-    try:
-        dt = datetime.fromisoformat(iso_ts)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        delta = datetime.now(timezone.utc) - dt
-        return max(0.0, delta.total_seconds() / 3600.0)
-    except ValueError:
-        return None
+    delta = datetime.now(timezone.utc) - dt
+    return max(0.0, delta.total_seconds() / 3600.0)
 
 
 @dataclass
@@ -756,9 +765,49 @@ class TriageStore:
             (ack_log_id,),
         ).fetchall()
         items: list[dict[str, Any]] = []
+        unsub_at_cache: dict[str, Optional[str]] = {}
         for r in rows:
             d = dict(r)
             d["can_undo_archive"] = is_action_undoable(d)
+
+            sender_email, sender_domain = parse_sender_parts(str(d.get("sender") or ""))
+            sender_key = self.normalize_sender_key(sender_email, sender_domain)
+            unsub_at: Optional[str] = None
+            if sender_key:
+                if sender_key not in unsub_at_cache:
+                    mem_row = conn.execute(
+                        "SELECT unsubscribed_at FROM sender_memory WHERE sender_key = ?",
+                        (sender_key,),
+                    ).fetchone()
+                    unsub_at_cache[sender_key] = mem_row["unsubscribed_at"] if mem_row else None
+                unsub_at = unsub_at_cache[sender_key]
+            unsub_dt = _parse_iso_utc(unsub_at)
+            row_dt = _parse_iso_utc(d.get("created_at"))
+            already_unsubbed = bool(unsub_dt and row_dt and unsub_dt >= row_dt)
+
+            unsub_url = ""
+            unsub_method = ""
+            if d.get("status") == "ok" and d.get("action") == "archive":
+                cached = self._find_cached_extraction_conn(
+                    conn,
+                    str(d.get("account") or ""),
+                    str(d.get("internal_id") or ""),
+                    str(d.get("rfc_message_id") or ""),
+                )
+                ut = cached.get("unsub_target") if isinstance(cached, dict) else None
+                if isinstance(ut, dict):
+                    unsub_url = str(ut.get("url") or "").strip()
+                    unsub_method = str(ut.get("kind") or "").strip()
+
+            d["unsubscribed"] = already_unsubbed
+            d["can_unsubscribe"] = bool(
+                d.get("status") == "ok"
+                and d.get("action") == "archive"
+                and unsub_url
+                and not already_unsubbed
+            )
+            d["unsub_url"] = unsub_url
+            d["unsub_method"] = unsub_method
             items.append(d)
         max_log_id = max((int(r["id"]) for r in items), default=ack_log_id)
 
@@ -956,7 +1005,7 @@ class TriageStore:
             where_clauses.append("run_id = ?")
             params.append(run_filt)
         if needle:
-            escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            escaped = self._escape_like(needle)
             like_pat = f"%{escaped}%"
             where_clauses.append(
                 "(lower(sender) LIKE ? ESCAPE '\\' OR lower(subject) LIKE ? ESCAPE '\\' "
@@ -1045,6 +1094,63 @@ class TriageStore:
                 ),
             )
             return True
+
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    @classmethod
+    def _find_cached_extraction_conn(
+        cls,
+        conn: sqlite3.Connection,
+        account: str,
+        internal_id: str,
+        rfc_message_id: str = "",
+    ) -> Optional[dict[str, Any]]:
+        acct = str(account or "").strip()
+        iid = str(internal_id or "").strip()
+        raw_rfc = str(rfc_message_id or "").strip()
+        rfc_clean = raw_rfc.strip("<> ").strip()
+        if not acct or (not iid and not rfc_clean):
+            return None
+
+        esc = cls._escape_like
+        patterns: list[str] = []
+        if iid and rfc_clean:
+            patterns.append(f"%:{esc(acct)}:{esc(iid)}:{esc(rfc_clean)}")
+            if raw_rfc and raw_rfc != rfc_clean:
+                patterns.append(f"%:{esc(acct)}:{esc(iid)}:{esc(raw_rfc)}")
+        if rfc_clean:
+            patterns.append(f"%:{esc(acct)}:%:{esc(rfc_clean)}")
+            if raw_rfc and raw_rfc != rfc_clean:
+                patterns.append(f"%:{esc(acct)}:%:{esc(raw_rfc)}")
+        if iid:
+            patterns.append(f"%:{esc(acct)}:{esc(iid)}:%")
+
+        for pat in patterns:
+            row = conn.execute(
+                "SELECT extracted_json FROM extracted_cache "
+                "WHERE cache_key LIKE ? ESCAPE '\\' ORDER BY cached_at DESC LIMIT 1",
+                (pat,),
+            ).fetchone()
+            if not row:
+                continue
+            try:
+                parsed = json.loads(row["extracted_json"])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+        return None
+
+    def find_cached_extraction(
+        self,
+        account: str,
+        internal_id: str,
+        rfc_message_id: str = "",
+    ) -> Optional[dict[str, Any]]:
+        with self._conn() as conn:
+            return self._find_cached_extraction_conn(conn, account, internal_id, rfc_message_id)
 
     def get_cached_extraction(self, cache_key: str) -> Optional[dict[str, Any]]:
         with self._conn() as conn:

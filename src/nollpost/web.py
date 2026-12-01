@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlparse, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -27,13 +27,14 @@ from pydantic import BaseModel
 from nollpost.auto_runner import _is_mail_running, async_acquire_run_lock, async_run_auto_triage
 from nollpost.config import VALID_GMAIL_ARCHIVE_STRATEGIES, TriageConfig, update_config_file
 from nollpost.executor import BatchExecutor
+from nollpost.extractor import extract_email_info
 from nollpost.mail_bridge import AppleMailBridge, parse_sender_parts, validate_archive_destination
 from nollpost.missed_export import format_missed_bug_report, redact_missed_entry
-from nollpost.models import ClassifiedItem
+from nollpost.models import ClassifiedItem, ExecutionItemResult
 from nollpost.packs import BUILTIN_PACKS
 from nollpost.patterns_loader import load_unsub_patterns
 from nollpost.playwright_runner import is_public_http_url, run_playwright_action
-from nollpost.scanner import ScanSnapshot, run_scan
+from nollpost.scanner import ScanSnapshot, _deserialize_extracted, run_scan
 from nollpost.store import TriageStore
 from nollpost.updates import async_check_for_update
 
@@ -191,6 +192,10 @@ class SettingsUpdateRequest(BaseModel):
 
 class AutoAckRequest(BaseModel):
     max_log_id: Optional[int] = None
+
+
+class AuditUnsubscribeRequest(BaseModel):
+    headless: bool = True
 
 
 class SenderMemoryBulkRequest(BaseModel):
@@ -1090,6 +1095,176 @@ def create_app(
                     "ok": True,
                     "entry_id": entry_id,
                     "restored_to": f"{account}/{inbox_mailbox}",
+                }
+
+    @app.post("/api/audit-log/{entry_id}/unsubscribe")
+    async def api_audit_unsubscribe(
+        entry_id: int,
+        req: Optional[AuditUnsubscribeRequest] = None,
+    ) -> dict[str, Any]:
+        async with runtime.scan_lock:
+            async with async_acquire_run_lock(runtime.config.data_dir, wait_seconds=10.0) as got_lock:
+                if not got_lock:
+                    raise HTTPException(status_code=409, detail="Another Nollpost auto-triage run is currently busy")
+                entry = runtime.store.get_action_log_entry(entry_id)
+                if not entry:
+                    raise HTTPException(status_code=404, detail="Audit log entry not found")
+                if entry.get("status") != "ok" or entry.get("action") not in ("archive", "sweep_archive"):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Only completed archived actions can be unsubscribed here",
+                    )
+
+                account = str(entry.get("account") or "").strip()
+                internal_id = str(entry.get("internal_id") or "").strip()
+                rfc_message_id = str(entry.get("rfc_message_id") or "").strip()
+                sender = str(entry.get("sender") or "").strip()
+                subject = str(entry.get("subject") or "").strip()
+                archive_mailbox = str(entry.get("archive_mailbox") or "").strip()
+
+                snap = runtime.snapshots.get("inbox") or runtime.snapshots.get("catchup")
+                accounts_list = snap.accounts if snap else []
+                if not accounts_list:
+                    try:
+                        accounts_list = await asyncio.to_thread(runtime.bridge.list_accounts)
+                    except Exception:
+                        accounts_list = []
+                acct_archive_map = {a.name: a.archive_mailbox for a in accounts_list}
+                from_mailbox = (
+                    archive_mailbox
+                    or acct_archive_map.get(account)
+                    or runtime.config.archive_map.get(account)
+                    or "Archive"
+                )
+
+                sender_email, sender_domain = parse_sender_parts(sender)
+                extracted = None
+                cached = runtime.store.find_cached_extraction(account, internal_id, rfc_message_id)
+                if cached is not None:
+                    extracted = _deserialize_extracted(cached)
+                elif account and hasattr(runtime.bridge, "get_raw_source_by_rfc"):
+                    try:
+                        raw = await asyncio.to_thread(
+                            runtime.bridge.get_raw_source_by_rfc,
+                            account,
+                            from_mailbox,
+                            internal_id=internal_id,
+                            rfc_message_id=rfc_message_id,
+                        )
+                        extracted = extract_email_info(
+                            raw,
+                            sender_domain=sender_domain,
+                            consulting_enabled=runtime.config.consulting_enabled,
+                            wanted_domains=runtime.config.wanted_domains,
+                            enabled_packs=runtime.config.enabled_packs,
+                            patterns=load_unsub_patterns(runtime.config.patterns_path),
+                        )
+                    except Exception:
+                        extracted = None
+
+                if extracted is None or extracted.unsub_target is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No reliable unsubscribe target found for this message",
+                    )
+
+                acct_info = next((a for a in accounts_list if a.name == account), None)
+                user_email = acct_info.addresses[0] if (acct_info and acct_info.addresses) else ""
+                sender_mem = runtime.store.get_sender_memory(sender_email, sender_domain)
+                force_pw = bool(sender_mem and sender_mem.unsubscribed_at)
+                headless = req.headless if req is not None else True
+
+                unsub_t = extracted.unsub_target
+                outcome = await runtime.executor.execute_unsubscribe_target(
+                    unsub_t,
+                    fallback_unsub_url=extracted.fallback_unsub_url,
+                    user_email=user_email,
+                    headless=headless,
+                    force_playwright=force_pw,
+                )
+
+                uid = f"{account}:{from_mailbox}:{internal_id}"
+                if outcome.status == "success":
+                    runtime.store.record_unsubscribed(
+                        sender_email=sender_email,
+                        sender_domain=sender_domain,
+                        display_name=sender,
+                    )
+                    runtime.store.resolve_missed_for_message(
+                        account=account,
+                        internal_id=internal_id,
+                        sender_domain=sender_domain,
+                        note=f"Unsubscribed from auto-digest: {outcome.detail}",
+                    )
+                    endpoint_host = urlparse(outcome.final_url or unsub_t.url).netloc
+                    host_note = (
+                        f" [{endpoint_host}]"
+                        if endpoint_host and endpoint_host not in outcome.detail
+                        else ""
+                    )
+                    res = ExecutionItemResult(
+                        uid=uid,
+                        account=account,
+                        internal_id=internal_id,
+                        sender=sender,
+                        subject=subject,
+                        action="unsub_only",
+                        status="ok",
+                        detail=f"{outcome.detail}{host_note}",
+                        opened_target=outcome.final_url or unsub_t.url,
+                        screenshot_path=outcome.screenshot_path,
+                    )
+                    runtime.snapshots.clear()
+                else:
+                    runtime.store.enqueue_missed_unsubscribe(
+                        account=account,
+                        mailbox=from_mailbox,
+                        internal_id=internal_id,
+                        rfc_message_id=rfc_message_id,
+                        sender=sender,
+                        sender_domain=sender_domain,
+                        subject=subject,
+                        stage="playwright",
+                        failure_reason=outcome.detail,
+                        candidate_links=extracted.candidate_links,
+                        headers_snapshot=extracted.headers_snapshot,
+                        footer_html_snapshot=extracted.footer_html_snapshot,
+                        final_url=outcome.final_url,
+                        screenshot_path=outcome.screenshot_path or "",
+                    )
+                    res = ExecutionItemResult(
+                        uid=uid,
+                        account=account,
+                        internal_id=internal_id,
+                        sender=sender,
+                        subject=subject,
+                        action="unsub_only",
+                        status=outcome.status,
+                        detail=outcome.detail,
+                        opened_target=outcome.final_url,
+                        screenshot_path=outcome.screenshot_path,
+                    )
+
+                runtime.store.log_action(
+                    run_id=f"digest-unsub-{entry_id}",
+                    account=account or "unknown",
+                    internal_id=internal_id,
+                    sender=sender,
+                    subject=subject,
+                    action="unsub_only",
+                    status=res.status,
+                    detail=res.detail,
+                    archive_mailbox=archive_mailbox,
+                    rfc_message_id=rfc_message_id,
+                    source="manual",
+                )
+                return {
+                    "ok": outcome.status == "success",
+                    "entry_id": entry_id,
+                    "result": res.to_dict(),
+                    "stats": runtime.store.get_stats(),
+                    "missed": runtime.store.list_missed_unsubscribes(False),
+                    "digest": runtime.store.get_auto_digest(),
                 }
 
     @app.post("/api/unsub/mark-succeeded")

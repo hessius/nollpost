@@ -249,9 +249,39 @@ def test_mail_bridge_restore_to_inbox_guards_trash_and_builds_applescript(monkey
     )
     assert ok is True
     assert len(scripts) == 1
-    assert "123" in scripts[0]
-    assert "<m123@example.com>" in scripts[0]
-    assert "move targetMsg to destMailbox" in scripts[0]
+    script = scripts[0]
+    assert "123" in script
+    assert "repeat with windowDays in {30, 365}" in script
+    assert "first message of sourceMailbox whose date received >= cutoffDate and" in script
+    assert "m123@example.com" in script
+    assert "<m123@example.com>" in script
+    assert "if errNum is -1712 then error errMsg number errNum" in script
+    assert "count of messages of destMailbox" in script
+    assert "move targetMsg to destMailbox" in script
+    assert "every message of sourceMailbox whose message id is" not in script
+
+    # get_raw_source_by_rfc guards inputs, returns UTF-8 bytes, and raises FileNotFoundError on miss
+    with pytest.raises(ValueError, match="digits only"):
+        bridge.get_raw_source_by_rfc("iCloud", "Archive", internal_id="bad-id")
+    with pytest.raises(ValueError, match="required"):
+        bridge.get_raw_source_by_rfc("iCloud", "Archive")
+
+    rfc_scripts: list[str] = []
+
+    def fake_raw_ok(script: str, timeout: int = 70) -> str:
+        rfc_scripts.append(script)
+        return "From: test@example.com\r\nSubject: Hi\r\n\r\nBody"
+
+    monkeypatch.setattr("nollpost.mail_bridge.run_osascript", fake_raw_ok)
+    raw = bridge.get_raw_source_by_rfc("iCloud", "Archive", internal_id="123", rfc_message_id="<m123@example.com>")
+    assert b"Subject: Hi" in raw
+    assert len(rfc_scripts) == 1
+    assert "repeat with windowDays in {30, 365}" in rfc_scripts[0]
+    assert "first message of targetMailbox whose date received >= cutoffDate and" in rfc_scripts[0]
+
+    monkeypatch.setattr("nollpost.mail_bridge.run_osascript", lambda s, timeout=70: "__NOT_FOUND__")
+    with pytest.raises(FileNotFoundError, match="iCloud/Archive"):
+        bridge.get_raw_source_by_rfc("iCloud", "Archive", rfc_message_id="<missing@example.com>")
 
 
 def test_web_audit_log_and_one_click_undo_archive(tmp_path: Path, monkeypatch):

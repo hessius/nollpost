@@ -1275,6 +1275,96 @@ end extractMessageLine
         raw = run_osascript(script, timeout=120)
         return [x.strip() for x in raw.split(",") if x.strip()]
 
+    @staticmethod
+    def _rfc_predicate_applescript(rfc_message_id: str) -> str:
+        raw_rfc = rfc_message_id.strip()
+        stripped_rfc = raw_rfc.strip("<> ").strip()
+        if stripped_rfc and stripped_rfc != raw_rfc:
+            return (
+                f'(message id is "{escape_applescript(stripped_rfc)}" '
+                f'or message id is "{escape_applescript(raw_rfc)}")'
+            )
+        target = stripped_rfc or raw_rfc
+        return f'message id is "{escape_applescript(target)}"'
+
+    def _build_find_message_applescript(
+        self,
+        *,
+        id_val: int,
+        rfc_message_id: str,
+        mailbox_var: str = "sourceMailbox",
+        out_var: str = "targetMsg",
+    ) -> str:
+        lines = [f"set {out_var} to missing value"]
+        if id_val > 0:
+            lines.extend(
+                [
+                    "try",
+                    f"    set {out_var} to «class mssg» id {id_val} of {mailbox_var}",
+                    "on error errMsg number errNum",
+                    "    if errNum is -1712 then error errMsg number errNum",
+                    "end try",
+                ]
+            )
+        raw_rfc = rfc_message_id.strip()
+        if raw_rfc:
+            rfc_pred = self._rfc_predicate_applescript(raw_rfc)
+            lines.extend(
+                [
+                    f"if {out_var} is missing value then",
+                    "    repeat with windowDays in {30, 365}",
+                    "        set cutoffDate to (current date) - ((windowDays as integer) * days)",
+                    "        try",
+                    f"            set {out_var} to (first message of {mailbox_var} whose date received >= cutoffDate and {rfc_pred})",
+                    "        on error errMsg number errNum",
+                    "            if errNum is -1712 then error errMsg number errNum",
+                    "        end try",
+                    f"        if {out_var} is not missing value then exit repeat",
+                    "    end repeat",
+                    "end if",
+                ]
+            )
+        return "\n                ".join(lines)
+
+    def get_raw_source_by_rfc(
+        self,
+        account: str,
+        mailbox: str,
+        internal_id: str = "",
+        rfc_message_id: str = "",
+    ) -> bytes:
+        """Fetch raw RFC 822 bytes for a message by internal_id or bounded RFC Message-ID lookup."""
+        cleaned_id = str(internal_id).strip()
+        if cleaned_id and not re.fullmatch(r"\d+", cleaned_id):
+            raise ValueError(f"internal_id must be digits only, got {internal_id!r}")
+        if not cleaned_id and not rfc_message_id.strip():
+            raise ValueError("Either internal_id or rfc_message_id is required to read message source")
+
+        safe_acct = escape_applescript(account)
+        box_ref = mailbox_ref_applescript(mailbox, account_var="targetAccount", out_var="targetMailbox")
+        id_val = int(cleaned_id) if cleaned_id else 0
+        find_block = self._build_find_message_applescript(
+            id_val=id_val,
+            rfc_message_id=rfc_message_id,
+            mailbox_var="targetMailbox",
+            out_var="targetMsg",
+        )
+        script = _AS_HELPERS + f"""
+        tell application "Mail"
+            with timeout of 60 seconds
+                set targetAccount to account "{safe_acct}"
+                {box_ref}
+                {find_block}
+                if targetMsg is missing value then return "__NOT_FOUND__"
+                return source of targetMsg
+            end timeout
+        end tell
+        """
+        raw_str = run_osascript(script, timeout=70)
+        if raw_str.strip() == "__NOT_FOUND__":
+            raise FileNotFoundError(f"Message not found in {account}/{mailbox}")
+        return raw_str.encode("utf-8", errors="replace")
+
     def restore_to_inbox(
         self,
         account: str,
@@ -1297,35 +1387,50 @@ end extractMessageLine
         src_ref = mailbox_ref_applescript(src_box, account_var="targetAccount", out_var="sourceMailbox")
         dest_ref = mailbox_ref_applescript(dest_inbox, account_var="targetAccount", out_var="destMailbox")
         id_val = int(cleaned_id) if cleaned_id else 0
-        safe_rfc = escape_applescript(rfc_message_id.strip())
+        find_block = self._build_find_message_applescript(
+            id_val=id_val,
+            rfc_message_id=rfc_message_id,
+            mailbox_var="sourceMailbox",
+            out_var="targetMsg",
+        )
+
+        already_checks: list[str] = []
+        if id_val > 0:
+            already_checks.append(
+                f"""try
+                    set alreadyMsg to «class mssg» id {id_val} of destMailbox
+                    if alreadyMsg is not missing value then return "already_in_inbox"
+                on error errMsg number errNum
+                    if errNum is -1712 then error errMsg number errNum
+                end try"""
+            )
+        raw_rfc = rfc_message_id.strip()
+        if raw_rfc:
+            rfc_pred = self._rfc_predicate_applescript(raw_rfc)
+            already_checks.append(
+                f"""if (count of messages of destMailbox) <= 5000 then
+                    try
+                        set alreadyByRfc to (first message of destMailbox whose {rfc_pred})
+                        if alreadyByRfc is not missing value then return "already_in_inbox"
+                    on error errMsg number errNum
+                        if errNum is -1712 then error errMsg number errNum
+                    end try
+                end if"""
+            )
+        already_block = "\n                ".join(already_checks)
+
         script = _AS_HELPERS + f"""
         tell application "Mail"
             with timeout of 60 seconds
                 set targetAccount to account "{safe_acct}"
                 {src_ref}
                 {dest_ref}
-                set targetMsg to missing value
-                if {id_val} > 0 then
-                    try
-                        set targetMsg to «class mssg» id {id_val} of sourceMailbox
-                    end try
-                end if
-                if targetMsg is missing value and "{safe_rfc}" is not "" then
-                    try
-                        set matched to (every message of sourceMailbox whose message id is "{safe_rfc}")
-                        if (count of matched) > 0 then set targetMsg to item 1 of matched
-                    end try
-                end if
+                {find_block}
                 if targetMsg is not missing value then
                     move targetMsg to destMailbox
                     return "moved"
                 end if
-                if {id_val} > 0 then
-                    try
-                        set alreadyMsg to «class mssg» id {id_val} of destMailbox
-                        if alreadyMsg is not missing value then return "already_in_inbox"
-                    end try
-                end if
+                {already_block}
                 return "not_found"
             end timeout
         end tell

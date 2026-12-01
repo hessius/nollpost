@@ -1103,3 +1103,338 @@ def test_auto_digest_banner_and_one_click_rule_in_chromium(tmp_path: Path, monke
             store.close()
 
     asyncio.run(_run())
+
+
+def test_auto_digest_unsubscribe_endpoint_and_fallback(tmp_path: Path, monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    _setup_test_env(tmp_path, monkeypatch)
+
+    class _DynamicUnsubHandler(BaseHTTPRequestHandler):
+        mode = "ok"
+        hits: list[str] = []
+
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            _DynamicUnsubHandler.hits.append(f"POST:{self.path}")
+            if _DynamicUnsubHandler.mode == "fail":
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"server error")
+                return
+            body = b"<html><body><h1>You have been unsubscribed</h1></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            _DynamicUnsubHandler.hits.append(f"GET:{self.path}")
+            if _DynamicUnsubHandler.mode == "fail":
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"server error")
+                return
+            body = b"<html><body><h1>You have been unsubscribed</h1></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _DynamicUnsubHandler)
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    class _DigestFallbackBridge(FakeBridge):
+        def __init__(self):
+            super().__init__()
+            self.rfc_raw_calls: list[tuple[str, str, str, str]] = []
+
+        def get_raw_source_by_rfc(
+            self,
+            account: str,
+            mailbox: str,
+            internal_id: str = "",
+            rfc_message_id: str = "",
+        ) -> bytes:
+            self.rfc_raw_calls.append((account, mailbox, internal_id, rfc_message_id))
+            msg = EmailMessage()
+            msg["Subject"] = "Fallback Promo"
+            msg["From"] = "Fallback <news@fallback.example>"
+            msg["List-Unsubscribe"] = f"<{base_url}/fallback-unsub>"
+            msg.set_content("Unsubscribe")
+            msg.add_alternative(f"<a href='{base_url}/fallback-unsub'>Unsubscribe</a>", subtype="html")
+            return msg.as_bytes()
+
+    cfg = load_config()
+    store = TriageStore(cfg.db_path)
+    bridge = _DigestFallbackBridge()
+    app, token = create_app(cfg, store, bridge, token="digest-unsub-tok", allow_private_urls=True)
+    headers = {"X-Triage-Key": token}
+
+    try:
+        # 1. Cached auto-archived promo with unsub target
+        store.record_sender_preference("promo@shop.example", "Shop", "auto_archive", keep_subscribed=True)
+        store.set_cached_extraction(
+            "v5:c=0:p=:w=:pat=builtin:iCloud:101:m101",
+            {
+                "unsub_target": {
+                    "kind": "rfc8058_one_click",
+                    "url": f"{base_url}/one-click",
+                    "source": "header",
+                    "matched_label": "List-Unsubscribe-Post",
+                    "confidence": 1.0,
+                }
+            },
+        )
+        id_cached = store.log_action(
+            run_id="auto-1",
+            account="iCloud",
+            internal_id="101",
+            sender="Shop <promo@shop.example>",
+            subject="Weekly Deals",
+            action="archive",
+            status="ok",
+            detail="Auto-Archive",
+            archive_mailbox="Archive",
+            rfc_message_id="m101",
+            source="auto",
+        )
+        # 2. Cached auto-archived item with NO unsub target
+        store.set_cached_extraction("v5:c=0:p=:w=:pat=builtin:iCloud:102:m102", {"unsub_target": None})
+        id_no_unsub = store.log_action(
+            run_id="auto-1",
+            account="iCloud",
+            internal_id="102",
+            sender="Alerts <alerts@bank.example>",
+            subject="Card alert",
+            action="archive",
+            status="ok",
+            detail="Auto-Archive",
+            archive_mailbox="Archive",
+            rfc_message_id="m102",
+            source="auto",
+        )
+        # 3. Uncached auto-archived item for fallback failure + success test
+        id_fallback = store.log_action(
+            run_id="auto-1",
+            account="iCloud",
+            internal_id="103",
+            sender="Fallback <news@fallback.example>",
+            subject="Fallback Promo",
+            action="archive",
+            status="ok",
+            detail="Auto-Archive",
+            archive_mailbox="Archive",
+            rfc_message_id="m103",
+            source="auto",
+        )
+        # 4. Non-archive failed row (must be rejected with 400)
+        id_failed_row = store.log_action(
+            run_id="auto-1",
+            account="iCloud",
+            internal_id="104",
+            sender="Other <o@example.com>",
+            subject="Decline fail",
+            action="decline_and_archive",
+            status="failed",
+            detail="Timeout",
+            source="auto",
+        )
+
+        with TestClient(app) as client:
+            assert client.post(f"/api/audit-log/{id_cached}/unsubscribe").status_code == 401
+            assert client.post("/api/audit-log/999999/unsubscribe", headers=headers).status_code == 404
+            assert client.post(f"/api/audit-log/{id_failed_row}/unsubscribe", headers=headers).status_code == 400
+            assert client.post(f"/api/audit-log/{id_no_unsub}/unsubscribe", headers=headers).status_code == 400
+
+            digest0 = client.get("/api/auto/digest", headers=headers).json()
+            by_id0 = {it["id"]: it for it in digest0["items"]}
+            assert by_id0[id_cached]["can_unsubscribe"] is True
+            assert by_id0[id_cached]["unsubscribed"] is False
+            assert by_id0[id_cached]["unsub_url"] == f"{base_url}/one-click"
+            assert by_id0[id_cached]["unsub_method"] == "rfc8058_one_click"
+            assert by_id0[id_no_unsub]["can_unsubscribe"] is False
+            assert by_id0[id_no_unsub]["unsub_url"] == ""
+            assert digest0["unseen_count"] == 4
+
+            # Execute unsubscribe for cached auto-archived entry
+            res = client.post(
+                f"/api/audit-log/{id_cached}/unsubscribe",
+                headers=headers,
+                json={"headless": True},
+            )
+            assert res.status_code == 200
+            payload = res.json()
+            assert payload["ok"] is True
+            assert payload["result"]["status"] == "ok"
+            assert payload["stats"]["total_unsubscribed"] == 1
+
+            mem = store.get_sender_memory("promo@shop.example")
+            assert mem is not None
+            assert mem.unsubscribed_at is not None
+            assert mem.unsub_count == 1
+            assert mem.preferred_action is None
+            assert mem.keep_subscribed is False
+
+            # Logged as manual so unseen_count in auto digest does not grow
+            digest1 = payload["digest"]
+            assert digest1["unseen_count"] == 4
+            by_id1 = {it["id"]: it for it in digest1["items"]}
+            assert by_id1[id_cached]["can_unsubscribe"] is False
+            assert by_id1[id_cached]["unsubscribed"] is True
+            manual_logs = client.get("/api/audit-log?source=manual", headers=headers).json()
+            assert manual_logs["items"][0]["action"] == "unsub_only"
+            assert manual_logs["items"][0]["run_id"] == f"digest-unsub-{id_cached}"
+
+            # Failure path on cache-miss fallback enqueues missed_unsubscribes and does not mark unsubscribed
+            _DynamicUnsubHandler.mode = "fail"
+            fail_res = client.post(
+                f"/api/audit-log/{id_fallback}/unsubscribe",
+                headers=headers,
+                json={"headless": True},
+            )
+            assert fail_res.status_code == 200
+            fail_data = fail_res.json()
+            assert fail_data["ok"] is False
+            assert fail_data["result"]["status"] == "failed"
+            assert len(bridge.rfc_raw_calls) == 1
+            assert bridge.rfc_raw_calls[0] == ("iCloud", "Archive", "103", "m103")
+            assert store.get_sender_memory("news@fallback.example") is None
+            assert len(fail_data["missed"]) == 1
+            assert fail_data["missed"][0]["sender_domain"] == "fallback.example"
+
+            # Subsequent success resolves missed_unsubscribes for that message/domain
+            _DynamicUnsubHandler.mode = "ok"
+            ok_fb = client.post(
+                f"/api/audit-log/{id_fallback}/unsubscribe",
+                headers=headers,
+                json={"headless": True},
+            )
+            assert ok_fb.status_code == 200
+            assert ok_fb.json()["ok"] is True
+            assert ok_fb.json()["missed"] == []
+            assert store.get_sender_memory("news@fallback.example") is not None
+    finally:
+        srv.shutdown()
+        store.close()
+
+
+def test_auto_digest_unsubscribe_button_in_chromium(tmp_path: Path, monkeypatch):
+    import asyncio
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import uvicorn
+    from playwright.async_api import async_playwright
+
+    _setup_test_env(tmp_path, monkeypatch)
+
+    class _OkHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            body = b"<html><body><h1>You have been unsubscribed</h1></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    unsub_url = f"http://127.0.0.1:{srv.server_address[1]}/unsub"
+
+    class _UiDigestBridge(FakeBridge):
+        def check_for_new_mail(self) -> bool:
+            return False
+
+        def scan_mailbox_metadata(self, account: str, mailbox: str = "INBOX", limit: int = 500, include_attachments: bool = True, days_back: int = 0):
+            return []
+
+    cfg = load_config()
+    store = TriageStore(cfg.db_path)
+    store.set_cached_extraction(
+        "v5:c=0:p=:w=:pat=builtin:iCloud:55:m55",
+        {
+            "unsub_target": {
+                "kind": "https_link",
+                "url": unsub_url,
+                "source": "body",
+                "matched_label": "Unsubscribe",
+                "confidence": 0.9,
+            }
+        },
+    )
+    entry_id = store.log_action(
+        run_id="auto-20261201",
+        account="iCloud",
+        internal_id="55",
+        sender="Deals <deals@shop.example>",
+        subject="Auto-archived newsletter",
+        action="archive",
+        status="ok",
+        detail="Auto-Archive",
+        archive_mailbox="Archive",
+        rfc_message_id="m55",
+        source="auto",
+    )
+    app, token = create_app(cfg, store, _UiDigestBridge(), token="ui-digest-unsub", allow_private_urls=True)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    async def _run():
+        try:
+            deadline = time.monotonic() + 10.0
+            while not server.started and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert server.started
+
+            page_errors: list[str] = []
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                context = await browser.new_context(locale="en-US")
+                page = await context.new_page()
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                await page.goto(f"http://127.0.0.1:{port}/?key={token}", wait_until="domcontentloaded")
+                unsub_btn = page.locator(f'button[data-digest-unsub="{entry_id}"]')
+                undo_btn = page.locator(f'button[data-digest-undo="{entry_id}"]')
+                await unsub_btn.wait_for(timeout=8000)
+                await undo_btn.wait_for(timeout=5000)
+
+                await unsub_btn.click()
+                await page.locator("#confirm-modal:not(.hidden)").wait_for(timeout=5000)
+                modal_text = await page.locator("#confirm-modal").inner_text()
+                assert "Auto-archived newsletter" in modal_text
+                assert unsub_url in modal_text
+
+                await page.locator("#modal-confirm").click()
+                await page.locator("#results-banner:not(.hidden)").wait_for(timeout=10000)
+                assert await unsub_btn.count() == 0
+                assert "Unsubscribed" in (await page.locator("#auto-digest-banner").inner_text())
+                assert page_errors == []
+                await browser.close()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+            srv.shutdown()
+            store.close()
+
+    asyncio.run(_run())
