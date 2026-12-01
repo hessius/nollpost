@@ -405,3 +405,36 @@ def test_locate_and_install_macos_app_bundle_with_fallback_and_cli(tmp_path: Pat
     )
     assert cli.main(["setup", "--yes", "--skip-browser", "--skip-app"]) == 0
     assert skipped_calls == [True]
+
+
+def test_install_macos_app_bundle_stops_existing_instance_only_on_replace(tmp_path: Path):
+    src = tmp_path / "src" / "Nollpost.app"
+    exe = src / "Contents" / "MacOS" / "Nollpost"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    (src / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+
+    dest = tmp_path / "Applications" / "Nollpost.app"
+    stopped: list[Path] = []
+
+    # Fresh install should NOT invoke app_stopper
+    installed = install_macos_app_bundle(
+        source_bundle=src,
+        destinations=[dest],
+        app_stopper=stopped.append,
+    )
+    assert installed == dest
+    assert stopped == []
+
+    # Replacing an existing bundle via run_app_command MUST invoke app_stopper(dest) before swapping
+    opened: list[Path] = []
+    rc = run_app_command(
+        source_bundle=src,
+        destinations=[dest],
+        app_stopper=stopped.append,
+        app_opener=lambda p: opened.append(p) or 0,
+    )
+    assert rc == 0
+    assert stopped == [dest]
+    assert opened == [dest]

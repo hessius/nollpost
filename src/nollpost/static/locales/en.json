@@ -93,7 +93,7 @@
   "err.scan_failed_title": "Could Not Scan Mail.app",
   "err.permission_intro": "macOS blocked AppleScript access to Mail.app. Grant permission and retry:",
   "err.permission_step1": "Open <strong>System Settings → Privacy &amp; Security → Automation</strong>.",
-  "err.permission_step2": "Enable <strong>Mail</strong> under your terminal app (e.g. Terminal, iTerm2, Ghostty) or Python.",
+  "err.permission_step2": "Enable <strong>Mail</strong> under <strong>Nollpost</strong>, your terminal app (e.g. Terminal, iTerm2, Ghostty), or Python.",
   "err.permission_step3": "Make sure Mail.app is open, or run <code>nollpost doctor</code> in your terminal to verify.",
   "err.scan_failed_intro": "Nollpost encountered an error while reading Mail.app mailboxes. Make sure Mail.app is running and try again, or run <code>nollpost doctor</code> in your terminal.",
   "err.retry_scan": "Retry Scan",

@@ -1489,3 +1489,30 @@ def test_auto_digest_unsubscribe_button_in_chromium(tmp_path: Path, monkeypatch)
             store.close()
 
     asyncio.run(_run())
+
+
+def test_api_state_and_scan_surface_applescript_errors_as_json_detail(tmp_path: Path, monkeypatch):
+    _setup_test_env(tmp_path, monkeypatch)
+
+    class FailingBridge(FakeBridge):
+        def list_accounts(self) -> list[AccountInfo]:
+            raise RuntimeError(
+                "AppleScript error: 2773:4557: execution error: "
+                "Not authorized to send Apple events to Mail. (-1743)"
+            )
+
+    cfg = load_config()
+    store = TriageStore(cfg.db_path)
+    bridge = FailingBridge()
+    app, token = create_app(cfg, store, bridge, token="test-secret-token")
+    try:
+        with TestClient(app) as client:
+            state_resp = client.get("/api/state", headers={"X-Triage-Key": token})
+            assert state_resp.status_code == 500
+            assert "(-1743)" in state_resp.json()["detail"]
+
+            scan_resp = client.post("/api/scan", headers={"X-Triage-Key": token})
+            assert scan_resp.status_code == 500
+            assert "(-1743)" in scan_resp.json()["detail"]
+    finally:
+        store.close()

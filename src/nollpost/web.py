@@ -520,12 +520,18 @@ def create_app(
 
     @app.get("/api/state")
     async def api_state(mode: str = "inbox", refresh: bool = False) -> dict[str, Any]:
-        snap = await runtime.get_snapshot(mode=mode, refresh=refresh, bypass_cache=refresh)
+        try:
+            snap = await runtime.get_snapshot(mode=mode, refresh=refresh, bypass_cache=refresh)
+        except (RuntimeError, TimeoutError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         return snap.to_dict()
 
     @app.post("/api/scan")
     async def api_scan(mode: str = "inbox") -> dict[str, Any]:
-        snap = await runtime.get_snapshot(mode=mode, refresh=True, bypass_cache=True)
+        try:
+            snap = await runtime.get_snapshot(mode=mode, refresh=True, bypass_cache=True)
+        except (RuntimeError, TimeoutError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         return snap.to_dict()
 
     @app.get("/api/scan/status")

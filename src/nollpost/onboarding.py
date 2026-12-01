@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -269,11 +271,77 @@ def locate_macos_app_bundle(explicit_source: Optional[Path] = None) -> Optional[
     return None
 
 
+def _stop_running_app_bundle(dest: Path, timeout_seconds: float = 3.0) -> None:
+    """Terminate any running Nollpost.app instance launched from `dest` before replacing it."""
+    if platform.system() != "Darwin":
+        return
+    exe = dest / "Contents" / "MacOS" / "Nollpost"
+    pgrep = Path("/usr/bin/pgrep")
+    if not pgrep.is_file():
+        return
+
+    proc = subprocess.run(
+        [str(pgrep), "-f", str(exe)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return
+
+    pids: list[int] = []
+    for line in proc.stdout.splitlines():
+        raw = line.strip()
+        if not raw.isdigit():
+            continue
+        pid = int(raw)
+        if pid != os.getpid():
+            pids.append(pid)
+    if not pids:
+        return
+
+    pkill = Path("/usr/bin/pkill")
+    for pid in pids:
+        if pkill.is_file():
+            subprocess.run([str(pkill), "-TERM", "-P", str(pid)], capture_output=True, check=False)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    deadline = time.monotonic() + timeout_seconds
+    alive = list(pids)
+    while alive and time.monotonic() < deadline:
+        remaining: list[int] = []
+        for pid in alive:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                continue
+            remaining.append(pid)
+        alive = remaining
+        if alive:
+            time.sleep(0.1)
+
+    for pid in alive:
+        if pkill.is_file():
+            subprocess.run([str(pkill), "-KILL", "-P", str(pid)], capture_output=True, check=False)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if alive:
+        time.sleep(0.1)
+
+
 def install_macos_app_bundle(
     source_bundle: Optional[Path] = None,
     *,
     destinations: Optional[list[Path]] = None,
     output_fn: Callable[[str], None] = print,
+    app_stopper: Optional[Callable[[Path], None]] = None,
 ) -> Optional[Path]:
     """Copy Nollpost.app into /Applications (falling back to ~/Applications)."""
     src = locate_macos_app_bundle(source_bundle)
@@ -330,6 +398,8 @@ def install_macos_app_bundle(
 
         try:
             if dest.exists():
+                stopper = app_stopper if app_stopper is not None else _stop_running_app_bundle
+                stopper(dest)
                 dest.rename(backup)
             staging.rename(dest)
         except OSError as exc:
@@ -365,6 +435,7 @@ def run_app_command(
     destinations: Optional[list[Path]] = None,
     output_fn: Callable[[str], None] = print,
     app_opener: Callable[[Path], int] = open_macos_app_bundle,
+    app_stopper: Optional[Callable[[Path], None]] = None,
 ) -> int:
     """Install Nollpost.app into /Applications (or ~/Applications) and launch the menu-bar icon."""
     if platform.system() != "Darwin" and source_bundle is None and destinations is None:
@@ -384,6 +455,7 @@ def run_app_command(
         source_bundle=src,
         destinations=destinations,
         output_fn=output_fn,
+        app_stopper=app_stopper,
     )
     if installed is None:
         output_fn(
