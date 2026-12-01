@@ -964,7 +964,7 @@ final class NollpostMenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private nonisolated static let upgradeCommand = "brew upgrade hessius/tap/nollpost"
 
     private func installedBundleVersion() -> String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.5.3"
     }
 
     private func resolvedConfigPath() -> String {
